@@ -9,7 +9,7 @@ import { createModelNameAnnotator } from "./model-annotations.js";
 export const IntelligencePlugin = {
   id: "opencode-plugin-intelligence",
   async setup(ctx) {
-    let leaderboard;
+    let annotateName;
     let errorMessage = null;
     try {
       const options = {
@@ -18,10 +18,13 @@ export const IntelligencePlugin = {
           errorMessage = `Leaderboard refresh failed; using saved scores. ${error.message ?? error}`;
         },
       };
-      leaderboard =
+      const leaderboard =
         process.env.OPENCODE_INTELLIGENCE_FORCE_REFRESH === "1"
           ? await refreshLeaderboardCache(options)
           : await readLeaderboardCache(options);
+      if (leaderboard.models.length) {
+        annotateName = createModelNameAnnotator(leaderboard);
+      }
     } catch (error) {
       console.warn(
         "opencode-plugin-intelligence: Failed to load Artificial Analysis leaderboard cache",
@@ -31,8 +34,7 @@ export const IntelligencePlugin = {
     }
 
     let registration;
-    if (leaderboard?.models?.length) {
-      const annotateName = createModelNameAnnotator(leaderboard);
+    if (annotateName) {
       registration = await ctx.model.transform((editor) => {
         for (const model of editor.list()) {
           const name = annotateName(model.id, model.name);
@@ -44,13 +46,22 @@ export const IntelligencePlugin = {
         }
       });
     }
-    const statusRegistration = await ctx.rpc.register(cacheStatusRpc, {
-      status: async () => errorMessage,
-    });
+    let statusRegistration;
+    try {
+      statusRegistration = await ctx.rpc.register(cacheStatusRpc, {
+        status: async () => errorMessage,
+      });
+    } catch (error) {
+      await registration?.dispose();
+      throw error;
+    }
 
     return async () => {
-      await statusRegistration.dispose();
-      await registration?.dispose();
+      try {
+        await statusRegistration.dispose();
+      } finally {
+        await registration?.dispose();
+      }
     };
   },
 };

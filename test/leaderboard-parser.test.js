@@ -45,10 +45,10 @@ test("searching nested unmatched arrays does not repeat traversal", (t) => {
       ],
     })}\n`,
   );
-  const values = t.mock.method(Object, "values");
+  const entries = t.mock.method(Object, "entries");
   assert.equal(extractLeaderboardSnapshot(html).modelCount, 1);
   assert.ok(
-    values.mock.callCount() <= depth + 2,
+    entries.mock.callCount() > 0 && entries.mock.callCount() <= depth + 2,
     "traversal work must stay linear",
   );
 });
@@ -124,4 +124,53 @@ test("parses initialModels from the current leaderboard page", () => {
   assert.equal(snapshot.modelCount, 1);
   assert.equal(snapshot.models[0].slug, "example");
   assert.equal(snapshot.models[0].intelligenceIndex, 0);
+});
+
+test("preserves release metadata and selects the largest usable Flight array", () => {
+  const bad = { intelligenceIndex: 99 };
+  const preview = { shortName: "Preview", intelligenceIndex: 50 };
+  const release = { slug: "glm-5-4", name: "GLM-5.4" };
+  const models = [
+    {
+      release,
+      shortName: "GLM-5.4 (low)",
+      suffix: "Low",
+      isReasoning: true,
+      intelligenceIndex: 31.02,
+    },
+    {
+      release,
+      shortName: "GLM-5.4 (non-reasoning)",
+      suffix: "Non-reasoning",
+      isReasoning: false,
+      intelligenceIndex: 0,
+    },
+  ];
+  const html =
+    flightScript(`1:${JSON.stringify({ models: [bad, bad, preview] })}\n`) +
+    flightScript(
+      `2:${JSON.stringify({ models: [bad], initialModels: models })}\n`,
+    );
+  const snapshot = extractLeaderboardSnapshot(html);
+  assert.equal(snapshot.modelCount, 2);
+  assert.equal(snapshot.models[0].slug, release.slug);
+  assert.equal(snapshot.models[0].releaseName, release.name);
+  assert.equal(snapshot.models[0].suffix, "Low");
+  assert.equal(snapshot.models[0].isReasoning, true);
+  assert.equal(snapshot.models[1].isReasoning, false);
+  assert.equal(snapshot.models[1].intelligenceIndex, 0);
+});
+
+test("incomplete scored rows do not hide a valid initialModels array", () => {
+  const payload = {
+    models: [
+      { intelligenceIndex: 45 },
+      { intelligenceIndex: 42, shortName: "   " },
+    ],
+    initialModels: [{ shortName: "Example", intelligenceIndex: 30 }],
+  };
+  const result = extractLeaderboardSnapshot(
+    flightScript(`1:${JSON.stringify(payload)}\n`),
+  );
+  assert.equal(result.models[0].shortName, "Example");
 });

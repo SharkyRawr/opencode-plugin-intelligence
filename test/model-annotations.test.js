@@ -185,3 +185,120 @@ test("matches catalog IDs to leaderboard slugs without losing benchmark variants
     assert.equal(annotate(name, name), name);
   }
 });
+
+test("shared release slugs preserve effort and reasoning regardless of row order", () => {
+  const models = [
+    ["low", 31.02, true],
+    ["high", 35.86, true],
+    ["max", 41.68, true],
+    ["non-reasoning", 22.43, false],
+  ].map(([suffix, intelligenceIndex, isReasoning]) => ({
+    slug: "glm-5-4",
+    releaseName: "GLM-5.4",
+    shortName: `GLM-5.4 (${suffix})`,
+    suffix,
+    isReasoning,
+    intelligenceIndex,
+  }));
+  for (const rows of [models, models.toReversed()]) {
+    const annotate = createModelNameAnnotator({ models: rows });
+    for (const [id, name, score] of [
+      ["glm-5-4", "GLM-5.4", 41.68],
+      ["host/glm-5.4", "Alias", 41.68],
+      ["glm-5-4-high", "GLM-5.4", 35.86],
+      ["glm-5-4-high", "GLM-5.4 (low effort)", 31.02],
+      ["glm-5-4", "GLM-5.4 (non thinking)", 22.43],
+      ["glm-5-4", "GLM-5.4 (non-thinking)", 22.43],
+      ["glm-5-4-non-reasoning", "GLM-5.4", 22.43],
+      ["glm-5-4-non-reasoning", "GLM-5.4 (thinking)", 41.68],
+    ]) {
+      assert.equal(annotate(id, name), `${name} (AIQ: ${score})`);
+    }
+  }
+});
+
+test("a specific legacy ID beats a bare name and an explicit display variant beats both", () => {
+  const annotate = createModelNameAnnotator({
+    models: [
+      { slug: "glm-5-2", shortName: "GLM-5.2 (max)", intelligenceIndex: 33.71 },
+      {
+        slug: "glm-5-2-non-reasoning",
+        shortName: "GLM-5.2 (non-reasoning)",
+        intelligenceIndex: 22.43,
+      },
+    ],
+  });
+  const id = "glm-5-2-non-reasoning";
+  assert.equal(annotate(id, "GLM-5.2"), "GLM-5.2 (AIQ: 22.43)");
+  assert.equal(annotate(id, "GLM-5.2 (max)"), "GLM-5.2 (max) (AIQ: 33.71)");
+});
+
+test("release aliases and metadata disambiguate opaque short names", () => {
+  const annotate = createModelNameAnnotator({
+    models: [
+      {
+        releaseName: "Example",
+        shortName: "Alpha",
+        suffix: "High, Default Fallback",
+        isReasoning: true,
+        intelligenceIndex: 30,
+      },
+      {
+        releaseName: "Example",
+        shortName: "Beta",
+        suffix: "Low",
+        isReasoning: true,
+        intelligenceIndex: 25,
+      },
+      {
+        releaseName: "Example",
+        shortName: "Gamma",
+        isReasoning: false,
+        intelligenceIndex: 20,
+      },
+    ],
+  });
+  assert.equal(annotate("custom", "Example"), "Example (AIQ: 30)");
+  assert.equal(annotate("custom", "Example (low)"), "Example (low) (AIQ: 25)");
+  assert.equal(
+    annotate("custom", "Example (non-thinking)"),
+    "Example (non-thinking) (AIQ: 20)",
+  );
+});
+
+test("version separators preserve numeric boundaries and negative scores stay stable", () => {
+  const annotate = createModelNameAnnotator({
+    models: [
+      { shortName: "K2 Horizon 3.7B", intelligenceIndex: 8.02 },
+      { shortName: "GLM-5.3", intelligenceIndex: -1.3 },
+    ],
+  });
+  assert.equal(annotate("k2-horizon-37b", "K2 Horizon 37B"), "K2 Horizon 37B");
+  assert.equal(annotate("k2-horizon-3-7b", "Alias"), "Alias (AIQ: 8.02)");
+  assert.equal(annotate("glm-53", "GLM-53"), "GLM-53");
+  const once = annotate("glm-5-3", "GLM-5.3 [AAII -1]");
+  assert.equal(once, "GLM-5.3 (AIQ: -1.3)");
+  assert.equal(annotate("glm-5-3", once), once);
+});
+
+test("older snapshots with no slugs retain qualified and bare name matches", () => {
+  const annotate = createModelNameAnnotator({
+    models: [
+      { shortName: "GLM-5.4 (low)", intelligenceIndex: 31.02 },
+      { shortName: "GLM-5.4 (max)", intelligenceIndex: 41.68 },
+    ],
+  });
+  assert.equal(annotate("glm-5-4", "GLM-5.4"), "GLM-5.4 (AIQ: 41.68)");
+  assert.equal(annotate("glm-5-4-low", "GLM-5.4"), "GLM-5.4 (AIQ: 31.02)");
+});
+
+test("identically named variants have a stable tie break", () => {
+  const rows = [
+    { id: "b", shortName: "Example", intelligenceIndex: 61 },
+    { id: "a", shortName: "Example", intelligenceIndex: 59 },
+  ];
+  const score = (models) =>
+    createModelNameAnnotator({ models })("example", "Example");
+  assert.equal(score(rows), score(rows.toReversed()));
+  assert.match(score(rows), /AIQ:/);
+});

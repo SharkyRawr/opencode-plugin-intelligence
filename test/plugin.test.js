@@ -228,3 +228,54 @@ for (const failure of ["missing cache", "forced refresh", "expired cache"]) {
     await cleanup();
   });
 }
+
+test("a structurally invalid cache still registers the status RPC and reports a toast", async (t) => {
+  await withCache(
+    t,
+    JSON.stringify({ fetchedAt: new Date().toISOString(), models: [null] }),
+  );
+  const warnings = t.mock.method(console, "warn", () => {});
+  const notification = notificationContext(t);
+  const cleanup = await plugin.setup({ rpc: notification.rpc });
+  assert.equal(warnings.mock.callCount(), 1);
+  const [toast] = await notification.showStatus();
+  assert.match(
+    toast.message,
+    /scores are unavailable.*Invalid leaderboard cache/,
+  );
+  await cleanup();
+});
+
+for (const stage of ["registration", "disposal"]) {
+  test(`RPC ${stage} failure still disposes the model transform`, async (t) => {
+    await withCache(
+      t,
+      JSON.stringify({
+        fetchedAt: new Date().toISOString(),
+        models: [{ shortName: "Example", intelligenceIndex: 60 }],
+      }),
+    );
+    const dispose = t.mock.fn();
+    const setup = plugin.setup({
+      model: {
+        async transform() {
+          return { dispose };
+        },
+      },
+      rpc: {
+        async register() {
+          if (stage === "registration") throw new Error("registration failed");
+          return {
+            async dispose() {
+              throw new Error("disposal failed");
+            },
+          };
+        },
+      },
+    });
+    if (stage === "registration")
+      await assert.rejects(setup, /registration failed/);
+    else await assert.rejects(await setup, /disposal failed/);
+    assert.equal(dispose.mock.callCount(), 1);
+  });
+}

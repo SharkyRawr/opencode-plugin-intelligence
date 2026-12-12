@@ -1,59 +1,74 @@
-function decodeFlightChunk(chunk) {
-  return JSON.parse(`"${chunk}"`);
+export const LEADERBOARD_URL =
+  "https://artificialanalysis.ai/leaderboards/models";
+
+function nonemptyString(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function hasScoredModels(models) {
-  return (
-    Array.isArray(models) &&
-    models.some((model) =>
-      Number.isFinite(model?.intelligenceIndex ?? model?.intelligence_index),
-    )
-  );
+function simplifyModel(model) {
+  const intelligenceIndex =
+    model?.intelligenceIndex ?? model?.intelligence_index;
+  const shortName =
+    nonemptyString(model?.shortName) ?? nonemptyString(model?.short_name);
+  if (!Number.isFinite(intelligenceIndex) || !shortName) return null;
+
+  const releaseName = nonemptyString(model.release?.name);
+  const slug =
+    nonemptyString(model.slug) ?? nonemptyString(model.release?.slug);
+  const suffix = nonemptyString(model.suffix);
+  const isReasoning = model.isReasoning ?? model.is_reasoning;
+
+  return {
+    id: model.id ?? slug,
+    slug,
+    shortName,
+    ...(releaseName && { releaseName }),
+    ...(suffix && { suffix }),
+    ...(typeof isReasoning === "boolean" && { isReasoning }),
+    intelligenceIndex,
+    estimatedIntelligenceIndex:
+      model.intelligenceIndexIsEstimated ?? model.estimated_intelligence_index,
+    creator: {
+      name: model.modelCreatorName ?? model.model_creators?.name ?? null,
+      slug: model.model_creators?.slug ?? null,
+    },
+    modelUrl: model.model_url
+      ? `https://artificialanalysis.ai${model.model_url}`
+      : null,
+  };
 }
 
-function visit(value, predicate) {
-  if (predicate(value)) {
-    return value;
-  }
-
+function* modelArrays(value) {
+  if (!value || typeof value !== "object") return;
   if (Array.isArray(value)) {
-    for (const item of value) {
-      const result = visit(item, predicate);
-
-      if (result) {
-        return result;
-      }
-    }
-  } else if (value && typeof value === "object") {
-    for (const item of Object.values(value)) {
-      const result = visit(item, predicate);
-
-      if (result) {
-        return result;
-      }
-    }
+    for (const item of value) yield* modelArrays(item);
+    return;
   }
-
-  return null;
+  for (const [key, item] of Object.entries(value)) {
+    if ((key === "models" || key === "initialModels") && Array.isArray(item)) {
+      yield item;
+    }
+    yield* modelArrays(item);
+  }
 }
 
-function extractModelsFromFlightPayload(html) {
-  const chunkPattern = /self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g;
+export function extractLeaderboardSnapshot(html) {
+  const chunkPattern = /self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)/g;
 
   // Flight records can span script chunks, so reassemble them before parsing.
   const flightPayload = [...html.matchAll(chunkPattern)]
-    .map((match) => decodeFlightChunk(match[1]))
+    .map((match) => JSON.parse(match[1]))
     .join("");
 
+  // A page may embed small previews before the full leaderboard.
+  let models = [];
   for (const record of flightPayload.split("\n")) {
     const separatorIndex = record.indexOf(":");
     if (separatorIndex === -1) continue;
-    const payloadText = record.slice(separatorIndex + 1).trim();
+    const payloadText = record.slice(separatorIndex + 1);
     if (
-      (!payloadText.includes('"models"') &&
-        !payloadText.includes('"initialModels"')) ||
-      (!payloadText.includes('"intelligence_index"') &&
-        !payloadText.includes('"intelligenceIndex"'))
+      !/"(?:models|initialModels)"/.test(payloadText) ||
+      !/"(?:intelligence_index|intelligenceIndex)"/.test(payloadText)
     )
       continue;
 
@@ -63,62 +78,23 @@ function extractModelsFromFlightPayload(html) {
     } catch {
       continue;
     }
-    const matchedNode = visit(
-      payload,
-      (node) =>
-        hasScoredModels(node?.models) || hasScoredModels(node?.initialModels),
-    );
-    if (matchedNode)
-      return hasScoredModels(matchedNode.models)
-        ? matchedNode.models
-        : matchedNode.initialModels;
+    for (const rows of modelArrays(payload)) {
+      if (rows.length <= models.length) continue;
+      const usable = rows.map(simplifyModel).filter(Boolean);
+      if (usable.length > models.length) models = usable;
+    }
   }
 
-  throw new Error("Could not find leaderboard models in React Flight payload");
-}
-
-export function extractLeaderboardSnapshot(html) {
-  const models = extractModelsFromFlightPayload(html);
-
-  const simplifiedModels = models
-    .filter(
-      (model) =>
-        Number.isFinite(
-          model?.intelligenceIndex ?? model?.intelligence_index,
-        ) &&
-        typeof (model.shortName ?? model.short_name) === "string" &&
-        (model.shortName ?? model.short_name),
-    )
-    .map((model) => ({
-      id: model.id ?? model.slug,
-      slug: model.slug,
-      shortName: model.shortName ?? model.short_name,
-      intelligenceIndex: model.intelligenceIndex ?? model.intelligence_index,
-      estimatedIntelligenceIndex:
-        model.intelligenceIndexIsEstimated ??
-        model.estimated_intelligence_index,
-      creator: {
-        name: model.modelCreatorName ?? model.model_creators?.name ?? null,
-        slug: model.model_creators?.slug ?? null,
-      },
-      modelUrl: model.model_url
-        ? `https://artificialanalysis.ai${model.model_url}`
-        : null,
-    }));
-
-  if (simplifiedModels.length === 0) {
+  if (!models.length) {
     throw new Error(
-      "Leaderboard payload did not contain any models with intelligence scores",
+      "Could not find leaderboard models in React Flight payload",
     );
   }
-
   return {
     source: "artificialanalysis.ai",
     leaderboardUrl: LEADERBOARD_URL,
     fetchedAt: new Date().toISOString(),
-    modelCount: simplifiedModels.length,
-    models: simplifiedModels,
+    modelCount: models.length,
+    models,
   };
 }
-
-const LEADERBOARD_URL = "https://artificialanalysis.ai/leaderboards/models";

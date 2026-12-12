@@ -1,25 +1,19 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { extractLeaderboardSnapshot } from "./leaderboard-parser.js";
+import pkg from "../package.json" with { type: "json" };
+import {
+  extractLeaderboardSnapshot,
+  LEADERBOARD_URL,
+} from "./leaderboard-parser.js";
 
-const LEADERBOARD_URL = "https://artificialanalysis.ai/leaderboards/models";
 const FETCH_TIMEOUT_MS = 4000;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const pendingRefreshes = new Map();
 
-function resolveCachePath({ directory, worktree, cachePath }) {
-  if (cachePath) {
-    return path.resolve(cachePath);
-  }
-
-  void directory;
-  void worktree;
-  return defaultCachePath();
-}
-
-async function ensureDirectory(filePath) {
-  await mkdir(path.dirname(filePath), { recursive: true });
+function resolveCachePath(cachePath) {
+  return cachePath ? path.resolve(cachePath) : defaultCachePath();
 }
 
 async function fetchLeaderboardHtml() {
@@ -30,10 +24,11 @@ async function fetchLeaderboardHtml() {
     const response = await fetch(LEADERBOARD_URL, {
       signal: controller.signal,
       headers: {
-        "user-agent": "opencode-plugin-intelligence/0.1.1",
+        "user-agent": `opencode-plugin-intelligence/${pkg.version}`,
       },
     });
     if (!response.ok) {
+      controller.abort();
       throw new Error(
         `Artificial Analysis request failed with ${response.status}`,
       );
@@ -45,82 +40,82 @@ async function fetchLeaderboardHtml() {
   }
 }
 
-async function fetchLeaderboardSnapshot() {
-  const html = await fetchLeaderboardHtml();
-  return extractLeaderboardSnapshot(html);
+function validModel(model) {
+  return (
+    typeof model?.shortName === "string" &&
+    model.shortName.trim() &&
+    Number.isFinite(model.intelligenceIndex) &&
+    [model.slug, model.releaseName, model.suffix].every(
+      (value) => value == null || typeof value === "string",
+    ) &&
+    (model.isReasoning == null || typeof model.isReasoning === "boolean")
+  );
 }
 
 export async function readCacheFile(cacheFile) {
-  const raw = await readFile(cacheFile, "utf8");
-  return JSON.parse(raw);
+  const cached = JSON.parse(await readFile(cacheFile, "utf8"));
+  if (
+    !Array.isArray(cached?.models) ||
+    !cached.models.every(validModel) ||
+    (cached.modelCount !== undefined &&
+      cached.modelCount !== cached.models.length) ||
+    (cached.fetchedAt !== undefined &&
+      (typeof cached.fetchedAt !== "string" ||
+        !Number.isFinite(Date.parse(cached.fetchedAt))))
+  ) {
+    throw new Error("Invalid leaderboard cache format");
+  }
+  return cached;
 }
 
 export async function writeCacheFile(cacheFile, snapshot) {
-  await ensureDirectory(cacheFile);
-  await writeFile(cacheFile, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
-}
-
-export async function refreshLeaderboardCache({
-  directory,
-  worktree,
-  cachePath,
-} = {}) {
-  const resolvedCachePath = resolveCachePath({
-    directory,
-    worktree,
-    cachePath,
-  });
-  if (pendingRefreshes.has(resolvedCachePath))
-    return pendingRefreshes.get(resolvedCachePath);
-  const pending = (async () => {
-    const snapshot = await fetchLeaderboardSnapshot();
-    await writeCacheFile(resolvedCachePath, snapshot);
-    return snapshot;
-  })();
-  pendingRefreshes.set(resolvedCachePath, pending);
+  await mkdir(path.dirname(cacheFile), { recursive: true });
+  const temporary = `${cacheFile}.${randomUUID()}.tmp`;
+  const file = await open(temporary, "wx");
   try {
-    return await pending;
-  } finally {
-    pendingRefreshes.delete(resolvedCachePath);
+    try {
+      await file.writeFile(`${JSON.stringify(snapshot, null, 2)}\n`);
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, cacheFile);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
   }
 }
 
-export async function readLeaderboardCache({
-  directory,
-  worktree,
-  cachePath,
-  onRefreshError,
-} = {}) {
-  const resolvedCachePath = resolveCachePath({
-    directory,
-    worktree,
-    cachePath,
-  });
+export async function refreshLeaderboardCache({ cachePath } = {}) {
+  const file = resolveCachePath(cachePath);
+  if (pendingRefreshes.has(file)) return pendingRefreshes.get(file);
+  const pending = (async () => {
+    const snapshot = extractLeaderboardSnapshot(await fetchLeaderboardHtml());
+    await writeCacheFile(file, snapshot);
+    return snapshot;
+  })();
+  pendingRefreshes.set(file, pending);
+  try {
+    return await pending;
+  } finally {
+    pendingRefreshes.delete(file);
+  }
+}
 
+export async function readLeaderboardCache({ cachePath, onRefreshError } = {}) {
+  const file = resolveCachePath(cachePath);
   let cached;
   try {
-    cached = await readCacheFile(resolvedCachePath);
+    cached = await readCacheFile(file);
   } catch (error) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      error.code === "ENOENT"
-    ) {
-      return refreshLeaderboardCache({
-        directory,
-        worktree,
-        cachePath: resolvedCachePath,
-      });
-    }
-
+    if (error.code === "ENOENT")
+      return refreshLeaderboardCache({ cachePath: file });
     throw error;
   }
 
   const age = Date.now() - Date.parse(cached.fetchedAt);
   if (age >= 0 && age < CACHE_TTL_MS) return cached;
   try {
-    return await refreshLeaderboardCache({ cachePath: resolvedCachePath });
+    return await refreshLeaderboardCache({ cachePath: file });
   } catch (error) {
     console.warn(
       "opencode-plugin-intelligence: Refresh failed; using stale leaderboard cache",

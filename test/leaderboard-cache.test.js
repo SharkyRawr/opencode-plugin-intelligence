@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import pkg from "../package.json" with { type: "json" };
 import {
   readLeaderboardCache,
   refreshLeaderboardCache,
@@ -134,4 +135,70 @@ test("failed expiry refresh preserves the old cache and permits a later retry", 
       .intelligenceIndex,
     60,
   );
+});
+
+test("refresh aborts HTTP error bodies and reports the package version", async (t) => {
+  const file = await cachePath(t);
+  const fetch = t.mock.method(globalThis, "fetch", async () => ({
+    ok: false,
+    status: 429,
+  }));
+  await assert.rejects(refreshLeaderboardCache({ cachePath: file }), /429/);
+  const options = fetch.mock.calls[0].arguments[1];
+  assert.equal(options.signal.aborted, true);
+  assert.equal(
+    options.headers["user-agent"],
+    `opencode-plugin-intelligence/${pkg.version}`,
+  );
+});
+
+test("concurrent writers publish complete snapshots without truncating open readers", async (t) => {
+  const file = await cachePath(t);
+  await writeCacheFile(file, cached);
+  const reader = await open(file, "r");
+  try {
+    const writes = [1, 2, 3].map((id) => ({ ...cached, id }));
+    await Promise.all(writes.map((snapshot) => writeCacheFile(file, snapshot)));
+    assert.deepEqual(JSON.parse(await reader.readFile("utf8")), cached);
+    const current = JSON.parse(await readFile(file, "utf8"));
+    assert.deepEqual(current, writes[current.id - 1]);
+    assert.deepEqual(await readdir(path.dirname(file)), [path.basename(file)]);
+  } finally {
+    await reader.close();
+  }
+});
+
+test("failure to replace the cache cleans up the temporary file", async (t) => {
+  const file = await cachePath(t);
+  await mkdir(file);
+  await assert.rejects(writeCacheFile(file, cached));
+  assert.deepEqual(await readdir(path.dirname(file)), [path.basename(file)]);
+});
+
+test("malformed snapshots fail validation without refreshing or using invalid stale rows", async (t) => {
+  const file = await cachePath(t);
+  const fetch = mockFetch(t);
+  for (const snapshot of [
+    null,
+    {},
+    { models: "bad" },
+    { models: [null] },
+    { models: [{ shortName: " ", intelligenceIndex: 0 }] },
+    { models: [{ shortName: "Model", intelligenceIndex: "1" }] },
+    ...[
+      { slug: 1 },
+      { releaseName: [] },
+      { suffix: {} },
+      { isReasoning: "false" },
+    ].map((extra) => ({ models: [{ ...cached.models[0], ...extra }] })),
+    { ...cached, modelCount: 2 },
+    { ...cached, fetchedAt: "invalid" },
+  ]) {
+    await writeCacheFile(file, snapshot);
+    await assert.rejects(
+      readLeaderboardCache({ cachePath: file }),
+      /Invalid leaderboard cache/,
+    );
+  }
+  assert.equal(fetch.mock.callCount(), 0);
 });
